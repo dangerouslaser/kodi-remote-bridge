@@ -10,7 +10,8 @@ every button. While Kodi is on screen and Kodi asks for it ("grab"), it takes
 the remote over (EVIOCGRAB): the TV then sees nothing from it, so it draws no
 pointer and shows no input banners, and the daemon hands back to the TV every
 button Kodi doesn't use (volume, Home, power...) by writing it into another
-remote device. Kodi sends a heartbeat; without one the grab is released.
+remote device. Kodi sends a heartbeat; without one the grab is released and
+the daemon connects afresh, as it does when the TV wakes from standby.
 
 Protocol, one JSON object per line:
   -> {"hello": {"token", "version", "python", "devices", "pointer": [max_x, max_y]}}
@@ -65,16 +66,34 @@ import subprocess
 import sys
 import time
 
-VERSION = "0.6.5"
+VERSION = "0.6.6"
 CONFIG = os.environ.get("KODIREMOTE_CONFIG", "/var/lib/webosbrew/kodiremote.json")
 LOG = os.environ.get("KODIREMOTE_LOG", "/home/root/kodiremote.log")
 DEVICES = os.environ.get("KODIREMOTE_DEVICES", "/proc/bus/input/devices")
 INPUT_DIR = os.environ.get("KODIREMOTE_INPUT_DIR", "/dev/input")
 DEFAULT_DEVICES = r"^LGE (M-RCU|RCU|TONE|W-RCU|Simple)"
 RETRY = 5.0
+# After the TV wakes, or a dead connection is dropped, the daemon connects at
+# once, then retries this often for a while (the network can take a moment).
+RETRY_FAST = 1.0
+FAST_FOR = 30.0
 RESCAN = 30.0
-# Release the remote when Kodi has been silent this long.
+# Kodi's heartbeat comes every 2 s, whatever it asks. Silent this long, the
+# connection is dead even if it still looks open: the remote goes back to the
+# TV and the daemon connects afresh.
 HEARTBEAT_TIMEOUT = 6.0
+# How many times the TV has suspended: standby with Quick Start+ is a suspend
+# to RAM, which freezes the daemon and puts the TV's network to sleep. Kodi
+# keeps sending meanwhile, unanswered, so its kernel backs off retransmitting
+# (to two minutes): on waking, the old connection would deliver nothing until
+# the next retransmission, so the daemon connects afresh instead.
+SUSPENDS = os.environ.get("KODIREMOTE_SUSPENDS", "/sys/power/suspend_stats/success")
+WAKE_CHECK = 1.0
+# Where the kernel has no such counter, a standby still shows: the monotonic
+# clock stops while suspended, and the wall clock jumps ahead when the TV sets
+# it on waking. (So does any other step of the TV's clock: at worst one
+# reconnect too many.)
+CLOCK_JUMP = 10.0
 # Pointer updates sent to Kodi at most this often.
 POS_INTERVAL = 0.016
 # The same press can arrive on more than one remote device; drop the copies.
@@ -138,6 +157,10 @@ OVERLAY_URI = "luna://com.webos.surfacemanager/getCurrentState"
 # States that take no input: the remote stays Kodi's ("spinner": the TV's loading
 # spinner, up for many seconds around an input switch or an app update).
 NO_OVERLAY = ("", "none", "spinner")
+# For the heartbeat and reconnecting: the wall clock jumps when webOS sets it
+# after a standby. Python 2 (webOS 5) has no monotonic clock: there, as in
+# 0.6.5, a step forward can cost a reconnect and a step back delays them.
+clock = getattr(time, "monotonic", time.time)
 
 
 def log(text):
@@ -164,6 +187,16 @@ def read_config():
     except (IOError, OSError, ValueError):
         pass
     return None
+
+
+def suspend_count():
+    """How many times the TV has suspended since it booted, or None if the
+    kernel doesn't say (older kernels have no /sys/power/suspend_stats)."""
+    try:
+        with open(SUSPENDS) as f:
+            return int(f.read().strip())
+    except (IOError, OSError, ValueError):
+        return None
 
 
 def webos_major():
@@ -350,6 +383,7 @@ class Bridge(object):
         self.accepted = False
         self.inbuf = b""
         self.last_heard = 0.0
+        self.beating = False       # Kodi sends heartbeats on this connection
         self.want_grab = False
         self.consume = set()
         self.pointer = False
@@ -360,7 +394,11 @@ class Bridge(object):
         self.pointer_max = [1920, 1080]
         self.last_event = ("", 0.0, -1)
         self.next_connect = 0.0
+        self.fast_until = 0.0      # retry connecting every RETRY_FAST till then
         self.next_scan = 0.0
+        self.suspends = suspend_count()
+        self.wall_at, self.clock_at = time.time(), clock()
+        self.next_wake_check = 0.0
         self.self_stamp = self.stamp()
         self.luna = {}             # fd -> Luna
         self.watching = {}         # settings category -> its subscription
@@ -588,12 +626,15 @@ class Bridge(object):
                      "devices": [d.name for d in sorted(self.devices.values(), key=lambda d: d.index)]}
             sock.sendall((json.dumps({"hello": hello}) + "\n").encode("utf-8"))
             sock.setblocking(False)
-        except (IOError, OSError, socket.error):
+        except (IOError, OSError, socket.error) as e:
+            if clock() < self.fast_until:
+                log("cannot connect to Kodi yet: %s" % e)
             return
         self.sock, self.accepted, self.inbuf = sock, False, b""
-        self.last_heard = time.time()
+        self.beating = False
+        self.last_heard = clock()
 
-    def disconnect(self):
+    def disconnect(self, retry=RETRY):
         if self.sock is not None:
             try:
                 self.sock.close()
@@ -601,10 +642,30 @@ class Bridge(object):
                 pass
             if self.accepted:
                 log("Kodi connection closed")
-        self.sock, self.accepted = None, False
+        self.sock, self.accepted, self.beating = None, False, False
         self.kodi_grab = False
         self.apply_grab(False)
-        self.next_connect = time.time() + RETRY
+        self.next_connect = clock() + retry
+
+    def reconnect(self, why):
+        """Drop the connection, if any, and connect again right away."""
+        log(why)
+        self.disconnect(0)
+        self.fast_until = clock() + FAST_FOR
+
+    def check_wake(self):
+        """Reconnect if the TV has been in standby since the last look."""
+        count = suspend_count()
+        wall, mono = time.time(), clock()
+        jump = (wall - self.wall_at) - (mono - self.clock_at)  # always 0 on Python 2
+        self.wall_at, self.clock_at = wall, mono
+        if count is not None:
+            woke = self.suspends is not None and count != self.suspends
+            self.suspends = count
+            if woke:
+                self.reconnect("TV woke from standby: reconnecting to Kodi")
+        elif abs(jump) > CLOCK_JUMP:
+            self.reconnect("TV's clock jumped %+ds (standby?): reconnecting to Kodi" % jump)
 
     def read_socket(self):
         try:
@@ -616,7 +677,7 @@ class Bridge(object):
         if not data:
             self.disconnect()
             return
-        self.last_heard = time.time()
+        self.last_heard = clock()
         self.inbuf += data
         while b"\n" in self.inbuf:
             line, self.inbuf = self.inbuf.split(b"\n", 1)
@@ -646,6 +707,7 @@ class Bridge(object):
             except (TypeError, ValueError):
                 pass
         if "grab" in msg:
+            self.beating = True  # it's also the heartbeat
             self.consume = set(int(c) for c in msg.get("consume") or [])
             self.pointer = bool(msg.get("pointer"))
             self.kodi_grab = bool(msg["grab"]) and self.accepted
@@ -813,7 +875,7 @@ class Bridge(object):
 
     def loop(self):
         while True:
-            now = time.time()
+            now = clock()
             if now >= self.next_scan:
                 self.next_scan = now + RESCAN
                 current = self.stamp()
@@ -824,16 +886,25 @@ class Bridge(object):
                 self.watch_settings()
                 self.watch_overlay()
                 self.read_remote()
+            if now >= self.next_wake_check:
+                self.next_wake_check = now + WAKE_CHECK
+                self.check_wake()
+            # Kodi silent this long while the TV is awake: e.g. Kodi's box dropped
+            # off the network, or never answered the hello. (Until 0.6.6 this only
+            # released the remote, and only while taken over, and then waited on
+            # the old connection.)
+            if (self.sock is not None and (self.beating or not self.accepted)
+                    and clock() - self.last_heard > HEARTBEAT_TIMEOUT):
+                self.reconnect("no %s from Kodi: reconnecting"
+                               % ("heartbeat" if self.accepted else "answer"))
             if self.accepted and self.cursor_sent is None:
                 self.send_settings()
-            if self.sock is None and now >= self.next_connect:
+            # clock(), not now: a reconnect just above connects on this pass.
+            if self.sock is None and clock() >= self.next_connect:
                 self.connect()
                 if self.sock is None:
-                    self.next_connect = now + RETRY
-            if self.want_grab and now - self.last_heard > HEARTBEAT_TIMEOUT:
-                log("no heartbeat from Kodi")
-                self.kodi_grab = False
-                self.apply_grab(False)
+                    after = clock()  # connecting can block for seconds
+                    self.next_connect = after + (RETRY_FAST if after < self.fast_until else RETRY)
             fds = list(self.devices) + list(self.luna)
             if self.sock is not None:
                 fds.append(self.sock.fileno())
